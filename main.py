@@ -6,13 +6,21 @@ from pydantic import Field
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from astrbot.api import logger
-from astrbot.api.all import *
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.star import Context, Star, register
 from astrbot.api import AstrBotConfig
 from astrbot.core.agent.tool import FunctionTool
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.astr_agent_context import AstrAgentContext
+
+# 注意：不要在这里使用 `from astrbot.api.all import *`。
+# AstrBot 4.29.x 的 astrbot.api.all 没有定义 __all__，会通过
+# `from .message_components import *` 把 astrbot.core.message.components 的公有名字
+# 一并导出；而 components.py 在 Python < 3.14 时使用 `from pydantic.v1 import Field`。
+# 通配符导入因此会用 pydantic v1 的 Field 覆盖上面从 pydantic 导入的 v2 Field，
+# 使 LLM 工具类里 `Field(default_factory=...)` 的 parameters 变成 pydantic v1 的
+# FieldInfo 对象，进而在 FunctionTool 的 jsonschema 校验中抛出 ValidationError，
+# 最终导致插件在 AstrBot 4.29.x 上加载失败（v4.29.4 复现）。
 
 LATEST_MEDIA_TYPE_MAP = {
     "全部": "Movie,Episode,Audio,Video,Photo",
@@ -115,7 +123,7 @@ class EmbyDetailTool(FunctionTool[AstrAgentContext]):
 
 # --- 2. 插件主类 ---
 
-@register("astrbot_plugin_emby", "Gemini", "Emby 助手", "13.0.0")
+@register("astrbot_plugin_emby", "cyilin36", "Emby 助手", "v1.4.1")
 class EmbyPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
