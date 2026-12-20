@@ -11,11 +11,17 @@
         "default": "",
         "hint": "在 Emby 管理面板 -> 设置 -> API 密钥 中生成"
     },
+    "refresh_admin_only": {
+        "type": "bool",
+        "description": "仅允许 AstrBot 管理员刷新或刮削",
+        "default": true,
+        "hint": "刷新会影响共享媒体库。关闭后，所有已绑定用户都能刷新可见条目，包括递归刷新和覆盖元数据。"
+    },
     "search_limit": {
         "type": "int",
         "description": "搜索条目限制",
         "default": 10,
-        "hint": "指令及 AI 搜索影片时返回的最大条目数"
+        "hint": "指令及 AI 搜索影片时返回的最大条目数，也用于 AI 逐层浏览时的每页条数"
     },
     "latest_limit": {
         "type": "int",

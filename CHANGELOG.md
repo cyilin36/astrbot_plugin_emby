@@ -5,6 +5,14 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 新增
+
+- AI 工具 `browse_emby_media` 支持按片名搜索、从媒体库逐层浏览到单集、按季号或集号定位和翻页。
+- AI 工具 `refresh_emby_media` 支持刷新电影、剧、季或单集，可选择递归处理整剧或整季，默认补缺。
+- WebUI 新增 `refresh_admin_only`，默认仅允许已绑定 Emby 的 AstrBot 管理员提交刷新。
+
 ## [v1.4.1] - 2026-11-02
 
 ### 修复

@@ -1,7 +1,9 @@
 import json
 import os
-import httpx
+import re
 from typing import Any
+
+import httpx
 from pydantic import Field
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
@@ -32,7 +34,16 @@ LATEST_MEDIA_TYPE_MAP = {
 }
 
 LATEST_MEDIA_TYPE_LABELS = " / ".join(LATEST_MEDIA_TYPE_MAP.keys())
-USER_SCOPED_MEDIA_ENDPOINTS = ("Items",)
+USER_SCOPED_MEDIA_ENDPOINTS = ("Items", "Views")
+BROWSE_CHILD_TYPES = {
+    "CollectionFolder": "Movie,Series",
+    "UserView": "Movie,Series",
+    "Folder": "Movie,Series",
+    "Series": "Season",
+    "Season": "Episode",
+}
+REFRESH_TYPES = ("Movie", "Series", "Season", "Episode")
+REFRESH_MODES = ("default", "missing", "replace")
 WATCHED_FILTER_MAP = {
     "全部": None,
     "已看": "IsPlayed",
@@ -121,6 +132,66 @@ class EmbyDetailTool(FunctionTool[AstrAgentContext]):
             return json.dumps({"error": res["error"], "emby_server_address": host, "emby_server_id": sid}, ensure_ascii=False)
         return json.dumps({"detail": res, "emby_server_address": host, "emby_server_id": sid}, ensure_ascii=False)
 
+
+@pydantic_dataclass
+class EmbyBrowseTool(FunctionTool[AstrAgentContext]):
+    name: str = "browse_emby_media"
+    description: str = (
+        "逐层选择 Emby 刷新或刮削目标。无参数列出媒体库，传 keyword 搜索电影和剧，"
+        "用返回的 Id 作为 parent_id 依次展开媒体库、剧、季。已知季号或集号时传 number。"
+        "按实际编号选择，遇到同名、合并多集或目标不明确时列出候选让用户选，找不到单集时禁止改刷整季或整剧。"
+    )
+    parameters: dict = Field(default_factory=lambda: {
+        "type": "object",
+        "properties": {
+            "keyword": {"type": "string", "description": "电影名或剧名，可在指定媒体库内搜索"},
+            "parent_id": {"type": "string", "description": "媒体库、剧或季的 Id"},
+            "number": {"type": "integer", "description": "剧下的季号或季下的集号（非负整数），0 可选特别篇"},
+            "start_index": {"type": "integer", "description": "翻页起点（非负整数），翻页时传上次返回的 next_start_index"},
+        },
+    })
+    plugin: Any = None
+
+    async def call(self, context: ContextWrapper[AstrAgentContext], **kwargs) -> str:
+        if kwargs.keys() - self.parameters["properties"].keys():
+            return json.dumps({"error": "请按工具定义提供浏览参数"}, ensure_ascii=False)
+        result = await self.plugin.browse_media(context.context.event, **kwargs)
+        return json.dumps(result, ensure_ascii=False)
+
+
+@pydantic_dataclass
+class EmbyRefreshTool(FunctionTool[AstrAgentContext]):
+    name: str = "refresh_emby_media"
+    description: str = (
+        "仅在用户明确要求刷新或刮削时调用。用 browse_emby_media 等工具确定唯一目标的 Id 和 Type，"
+        "禁止猜测 ID。电影和单集直接提交，只有明确要求包含下级的整剧或整季才传 recursive=true。"
+        "默认补缺，用户明确要求覆盖已有元数据时才用 replace。成功表示请求已提交。"
+    )
+    parameters: dict = Field(default_factory=lambda: {
+        "type": "object",
+        "properties": {
+            "item_id": {"type": "string", "description": "选中条目的 Id"},
+            "item_type": {"type": "string", "enum": list(REFRESH_TYPES), "description": "选中条目的 Type"},
+            "recursive": {"type": "boolean", "description": "是否包含下级季和集，默认 false"},
+            "mode": {
+                "type": "string",
+                "enum": list(REFRESH_MODES),
+                "description": "default 按 Emby 默认规则刷新，missing 刮削补缺（默认），replace 覆盖元数据并补缺图片",
+            },
+        },
+        "required": ["item_id", "item_type"],
+    })
+    plugin: Any = None
+
+    async def call(self, context: ContextWrapper[AstrAgentContext], **kwargs) -> str:
+        if kwargs.keys() - self.parameters["properties"].keys() or not all(
+            key in kwargs for key in self.parameters["required"]
+        ):
+            return json.dumps({"error": "请按工具定义提供刷新参数，必须包含 item_id 和 item_type"}, ensure_ascii=False)
+        result = await self.plugin.refresh_media(context.context.event, **kwargs)
+        return json.dumps(result, ensure_ascii=False)
+
+
 # --- 2. 插件主类 ---
 
 @register("astrbot_plugin_emby", "cyilin36", "Emby 助手", "v1.4.1")
@@ -136,6 +207,8 @@ class EmbyPlugin(Star):
         self.context.add_llm_tools(EmbySearchTool(plugin=self))
         self.context.add_llm_tools(EmbyLatestTool(plugin=self))
         self.context.add_llm_tools(EmbyDetailTool(plugin=self))
+        self.context.add_llm_tools(EmbyBrowseTool(plugin=self))
+        self.context.add_llm_tools(EmbyRefreshTool(plugin=self))
 
     def _get_config_safe(self):
         # 使用框架注入的 config 对象（对应 WebUI 配置面板）
@@ -276,16 +349,177 @@ class EmbyPlugin(Star):
         if requires_user_binding and not uid:
             return {"error": "当前 UID 未绑定 Emby 用户，请联系管理员执行 /emby add"}
 
-        if uid and not any(k in endpoint for k in ["Users", "System", "Public", "Sessions", "Library"]):
-            url = f"{host}/emby/Users/{uid}/{endpoint.lstrip('/')}"
+        normalized_endpoint = endpoint.lstrip('/')
+        if requires_user_binding:
+            if normalized_endpoint.startswith("Items/") and not re.fullmatch(r"Items/[A-Za-z0-9_-]+", normalized_endpoint):
+                return {"error": "无效的媒体 ID"}
+            url = f"{host}/emby/Users/{uid}/{normalized_endpoint}"
         else:
-            url = f"{host}/emby/{endpoint.lstrip('/')}"
+            url = f"{host}/emby/{normalized_endpoint}"
 
         async with httpx.AsyncClient(verify=False, timeout=10.0) as client:
             try:
                 resp = await client.get(url, headers={"X-Emby-Token": key, "Accept": "application/json"}, params=params)
+                if not resp.is_success:
+                    return {"error": f"Emby 查询失败（HTTP {resp.status_code}）"}
                 return resp.json()
             except Exception as e: return {"error": str(e)}
+
+    @staticmethod
+    def _media_summary(item: dict) -> dict:
+        fields = (
+            "Id", "Type", "Name", "ProductionYear", "CollectionType", "SeriesName",
+            "SeriesId", "SeasonId", "ParentIndexNumber", "IndexNumber", "IndexNumberEnd",
+        )
+        return {key: item[key] for key in fields if item.get(key) is not None}
+
+    async def _get_media_item(self, event, item_id):
+        if not isinstance(item_id, str) or not item_id.strip():
+            return {"error": "请提供有效的媒体 ID"}
+        item_id = item_id.strip()
+        item = await self.api_request(f"Items/{item_id}", {}, event)
+        if isinstance(item, dict) and "error" in item:
+            return item
+        if not isinstance(item, dict) or str(item.get("Id", "")) != item_id or not item.get("Type"):
+            return {"error": "当前用户无法定位该条目，请重新选择"}
+        return item
+
+    async def browse_media(
+        self,
+        event: AstrMessageEvent,
+        keyword: str | None = None,
+        parent_id: str | None = None,
+        number: int | None = None,
+        start_index: int | None = 0,
+    ) -> dict:
+        if start_index is None:
+            start_index = 0
+        if type(start_index) is not int or start_index < 0:
+            return {"error": "翻页起点必须是非负整数"}
+        if number is not None and (type(number) is not int or number < 0):
+            return {"error": "季号或集号必须是非负整数"}
+        if keyword is not None and (not isinstance(keyword, str) or not keyword.strip()):
+            return {"error": "请提供有效的片名或剧名"}
+
+        parent = None
+        params = {"EnableImages": False, "EnableUserData": False}
+        if parent_id is not None:
+            parent = await self._get_media_item(event, parent_id)
+            if "error" in parent:
+                return parent
+            child_types = BROWSE_CHILD_TYPES.get(parent["Type"])
+            if not child_types:
+                return {"error": "请选择媒体库、剧或季来查看下级条目"}
+            params["ParentId"] = str(parent["Id"])
+        else:
+            child_types = "Movie,Series"
+
+        numbered = child_types in ("Season", "Episode")
+        if numbered and keyword:
+            return {"error": "剧或季下请按编号选择，省略 keyword"}
+        if not numbered and number is not None:
+            return {"error": "按编号选择时请提供剧或季的 parent_id"}
+
+        _, _, limit, _ = self._get_config_safe()
+        limit = max(1, limit)
+        list_views = parent is None and not keyword
+        if list_views:
+            result = await self.api_request("Views", {}, event)
+        else:
+            params.update(IncludeItemTypes=child_types, Recursive=not numbered)
+            if keyword:
+                params["SearchTerm"] = keyword.strip()
+            if not numbered:
+                params.update(StartIndex=start_index, Limit=limit, SortBy="SortName")
+            result = await self.api_request("Items", params, event)
+
+        if isinstance(result, dict) and "error" in result:
+            return result
+        if not isinstance(result, dict) or not isinstance(result.get("Items"), list):
+            return {"error": "Emby 返回的媒体列表格式异常"}
+        items = result["Items"]
+        if numbered:
+            # 先按真实季集号匹配，再分页，兼容特别篇、跳号和多集合并文件。
+            if number is not None:
+                items = [
+                    item for item in items
+                    if item.get("IndexNumber") is not None
+                    and item["IndexNumber"] <= number <= (item.get("IndexNumberEnd") or item["IndexNumber"])
+                ]
+            items.sort(key=lambda item: (item.get("IndexNumber") is None, item.get("IndexNumber") or 0, item.get("Name") or ""))
+
+        if numbered or list_views:
+            total = len(items)
+            items = items[start_index:start_index + limit]
+        else:
+            total_count = result.get("TotalRecordCount")
+            total = total_count if isinstance(total_count, int) else start_index + len(items)
+        page = {"items": [self._media_summary(item) for item in items], "total": total}
+        if parent:
+            page["parent"] = self._media_summary(parent)
+        if items and start_index + len(items) < total:
+            page["next_start_index"] = start_index + len(items)
+        return page
+
+    async def refresh_media(
+        self,
+        event: AstrMessageEvent,
+        item_id: str,
+        item_type: str,
+        recursive: bool | None = False,
+        mode: str | None = "missing",
+    ) -> dict:
+        if recursive is None:
+            recursive = False
+        if mode is None:
+            mode = "missing"
+        if self.config.get("refresh_admin_only", True) and not event.is_admin():
+            return {"error": "仅 AstrBot 管理员可刷新 Emby 媒体"}
+        if item_type not in REFRESH_TYPES or mode not in REFRESH_MODES:
+            return {"error": "不支持的媒体类型或刷新模式"}
+        if type(recursive) is not bool or (recursive and item_type not in ("Series", "Season")):
+            return {"error": "仅剧和季可递归刷新，recursive 必须是布尔值"}
+
+        # 刷新接口使用服务器密钥，提交前必须用当前绑定用户重新核对目标。
+        host, key, _, _ = self._get_config_safe()
+        item = await self._get_media_item(event, item_id)
+        if "error" in item:
+            return item
+        if item["Type"] != item_type:
+            return {"error": "目标类型不匹配，请重新选择媒体条目"}
+
+        target_id = str(item["Id"])
+        url = f"{host.rstrip('/')}/emby/Items/{target_id}/Refresh"
+        refresh_mode = "Default" if mode == "default" else "FullRefresh"
+        params = {
+            "Recursive": recursive,
+            "MetadataRefreshMode": refresh_mode,
+            "ImageRefreshMode": refresh_mode,
+            "ReplaceAllMetadata": mode == "replace",
+            "ReplaceAllImages": False,
+        }
+        try:
+            async with httpx.AsyncClient(verify=False, timeout=10.0) as client:
+                resp = await client.post(
+                    url, headers={"X-Emby-Token": key}, params=params,
+                    json={"ReplaceThumbnailImages": False},
+                )
+        except httpx.RequestError as e:
+            logger.warning(f"Emby 刷新请求通信失败: item_id={target_id}, mode={mode}, recursive={recursive}, error={e}")
+            return {"error": "与 Emby 通信失败，刷新提交状态未知，请先检查服务器，避免重复提交"}
+        if not resp.is_success:
+            logger.warning(f"Emby 刷新请求失败: item_id={target_id}, status={resp.status_code}")
+            return {"error": f"Emby 刷新请求失败（HTTP {resp.status_code}）"}
+        logger.info(
+            f"已提交 Emby 刷新: sender={event.get_sender_id()}, item_id={target_id}, "
+            f"type={item_type}, recursive={recursive}, mode={mode}"
+        )
+        return {
+            "status": "submitted",
+            "item": self._media_summary(item),
+            "recursive": recursive,
+            "mode": mode,
+        }
 
     # --- 3. 指令组 ---
 
